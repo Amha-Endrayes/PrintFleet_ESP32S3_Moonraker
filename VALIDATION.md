@@ -1,5 +1,9 @@
 # Validation record — 25 October 2026
 
+## Printer capacity and modal error fix — 18 December 2026
+
+The collector at `10.133.132.163` reported firmware `0.2.0-ota1`, `max_printers: 12`, and two saved printers. A disabled third printer was added through the live API, observed in `/api/status`, and removed; the original count and 2,617-byte configuration returned. The dashboard now displays failed Add Printer submissions in an alert inside the open dialog, above the modal backdrop. Firmware `0.2.1-ota2` was built and installed through the LAN OTA endpoint, booting from `app0` with the same collector ID and configuration size. On the updated firmware, a duplicate endpoint returned HTTP 409 with the expected error text, and the disabled third-printer add/remove test passed again. UI placement was code-reviewed; the dialog itself was not visually exercised in a browser automation run.
+
 ## Local OTA verification — 18 December 2026
 
 On the user's ESP32-S3 N16R8 at COM3 and `10.133.132.163`, the 64 KiB NVS region and original 3 MiB app slot were read to ignored local recovery files before the USB migration. The revised partition table retained NVS at `0x310000` and added `ota_1` at `0x320000`. PlatformIO built the 1,027,456-byte binary, flashed the bootloader, table, OTA metadata, and `ota_0` without erasing NVS, and verified the written hashes. The collector ID and 2,617-byte configuration matched before and after reboot. A LAN HTTP firmware upload wrote `ota_1` and booted it; the rollback endpoint then booted `ota_0`. The final rebuilt dashboard image was uploaded again over LAN and booted from `ota_1`, with the same collector ID and configuration size. The tested binary and recovery reads are in `.pio/recovery/` and excluded from Git because NVS contains secrets. This test does not prove recovery from a completely unbootable future image; USB recovery remains available.

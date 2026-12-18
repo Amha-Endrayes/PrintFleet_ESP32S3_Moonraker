@@ -20,7 +20,7 @@
 
 constexpr int MAX_PRINTERS=12, QUEUE_DEPTH=24, RESPONSE_LIMIT=16384, SAMPLE_LIMIT=24576;
 constexpr size_t CONFIG_LIMIT=24000, SETTINGS_BODY_LIMIT=14000, PRINTER_BODY_LIMIT=2048;
-constexpr const char *FIRMWARE_VERSION="0.2.0-ota1";
+constexpr const char *FIRMWARE_VERSION="0.2.1-ota2";
 WebServer web(80);
 Preferences prefs;
 SemaphoreHandle_t guard;
