@@ -21,7 +21,7 @@
 
 constexpr int MAX_PRINTERS=12, QUEUE_DEPTH=24, RESPONSE_LIMIT=16384, SAMPLE_LIMIT=24576;
 constexpr size_t CONFIG_LIMIT=24000, SETTINGS_BODY_LIMIT=14000, PRINTER_BODY_LIMIT=2048;
-constexpr const char *FIRMWARE_VERSION="0.3.0-vps-ota";
+constexpr const char *FIRMWARE_VERSION="0.3.1-vps-ota";
 WebServer web(80);
 Preferences prefs;
 SemaphoreHandle_t guard;
@@ -79,12 +79,19 @@ bool installVpsFirmware(JsonDocument &manifest,String &error){
   if(!Update.begin(size,U_FLASH)){error="Could not open inactive OTA slot";http.end();return false;}
   mbedtls_sha256_context digest;mbedtls_sha256_init(&digest);mbedtls_sha256_starts_ret(&digest,0);
   WiFiClient *stream=http.getStreamPtr();uint8_t chunk[2048];int remaining=size;
+  uint32_t lastProgress=millis();
   while(remaining>0){
-    size_t count=stream->readBytes(chunk,min(remaining,(int)sizeof(chunk)));
-    if(!count){error="Firmware download interrupted";break;}
+    int available=stream->available();
+    if(available<=0){
+      if(!http.connected()||millis()-lastProgress>30000){error="Firmware download interrupted after "+String(size-remaining)+" bytes";break;}
+      delay(10);continue;
+    }
+    int count=stream->read(chunk,min(remaining,min(available,(int)sizeof(chunk))));
+    if(count<=0){delay(10);continue;}
     mbedtls_sha256_update_ret(&digest,chunk,count);
     if(Update.write(chunk,count)!=count){error="Firmware flash write failed";break;}
     remaining-=count;
+    lastProgress=millis();
   }
   uint8_t hash[32];mbedtls_sha256_finish_ret(&digest,hash);mbedtls_sha256_free(&digest);
   char hex[65];for(int i=0;i<32;i++)sprintf(hex+i*2,"%02x",hash[i]);hex[64]=0;
