@@ -1,28 +1,33 @@
 """PrintFleet collector API. One uvicorn worker; SQLite resides on a persistent volume."""
 import asyncio
+import csv
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+import hashlib
 import hmac
+import io
 import json
 import os
 from pathlib import Path
 import re
 import sqlite3
 import time
+import uuid
 
 from fastapi import FastAPI, Depends, HTTPException, Query, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field, ConfigDict
 from starlette.concurrency import run_in_threadpool
 
 DB = os.getenv('DATABASE_PATH', '/data/printfleet.db')
 RETENTION = int(os.getenv('RETENTION_DAYS', '30'))
 MAX_BODY = 32768
+MAX_FIRMWARE = 3145728
 ID = r'^[A-Za-z0-9_-]{1,64}$'
 
 
-def connect():
-    db = sqlite3.connect(DB, timeout=10)
+def connect(*, streaming=False):
+    db = sqlite3.connect(DB, timeout=10, check_same_thread=not streaming)
     db.row_factory = sqlite3.Row
     db.execute('PRAGMA busy_timeout=10000')
     return db
@@ -88,7 +93,7 @@ app = FastAPI(title='PrintFleet', lifespan=lifespan, docs_url=None, redoc_url=No
 @app.middleware('http')
 async def bounded_body(request, call_next):
     # Enforce actual bytes, including chunked bodies, before JSON parsing.
-    if request.method == 'POST':
+    if request.method == 'POST' and request.url.path != '/api/v1/firmware':
         body = bytearray()
         async for chunk in request.stream():
             body.extend(chunk)
@@ -194,6 +199,127 @@ def history(collector_id: str = Query(pattern=ID), printer_id: str = Query(patte
             AND received_at>=? AND COALESCE(captured_at,received_at)>=?
             GROUP BY t ORDER BY t LIMIT ?''', (width, width, collector_id, printer_id, start, start, limit)).fetchall()
     return {'points': [dict(r) for r in rows], 'bucket_seconds': width}
+
+
+def firmware_dir():
+    path = Path(DB).parent / 'firmware'
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def published_firmware():
+    path = firmware_dir() / 'manifest.json'
+    if not path.exists():
+        raise HTTPException(404, 'No firmware published')
+    return json.loads(path.read_text(encoding='utf-8'))
+
+
+@app.post('/api/v1/firmware', dependencies=[Depends(auth('DASHBOARD_TOKEN'))])
+async def publish_firmware(request: Request, version: str = Query(pattern=r'^[A-Za-z0-9._-]{1,48}$')):
+    directory = firmware_dir()
+    temporary = directory / ('upload-' + uuid.uuid4().hex + '.tmp')
+    digest = hashlib.sha256()
+    size = 0
+    try:
+        with temporary.open('wb') as output:
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > MAX_FIRMWARE:
+                    raise HTTPException(413, 'Firmware exceeds 3 MiB OTA slot')
+                digest.update(chunk)
+                output.write(chunk)
+        with temporary.open('rb') as uploaded:
+            magic = uploaded.read(1)
+        if size < 4096 or magic != b'\xe9':
+            raise HTTPException(400, 'Not an ESP32 application image')
+        sha = digest.hexdigest()
+        image = directory / (sha + '.bin')
+        os.replace(temporary, image)
+        manifest = {'version': version, 'size': size, 'sha256': sha,
+                    'url': '/api/v1/firmware/image'}
+        metadata = directory / ('manifest-' + uuid.uuid4().hex + '.tmp')
+        metadata.write_text(json.dumps(manifest), encoding='utf-8')
+        os.replace(metadata, directory / 'manifest.json')
+        return manifest
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+@app.get('/api/v1/firmware', dependencies=[Depends(auth('DASHBOARD_TOKEN'))])
+def firmware_info():
+    try:
+        return published_firmware()
+    except HTTPException as error:
+        if error.status_code == 404:
+            return {'published': False}
+        raise
+
+
+@app.get('/api/v1/firmware/manifest', dependencies=[Depends(auth('INGEST_TOKEN'))])
+def firmware_manifest():
+    return published_firmware()
+
+
+def firmware_image(sha256=None):
+    sha256 = sha256 or published_firmware()['sha256']
+    image = firmware_dir() / (sha256 + '.bin')
+    if not image.is_file():
+        raise HTTPException(404, 'Firmware image missing')
+    return FileResponse(image, media_type='application/octet-stream', filename='printfleet.bin')
+
+
+@app.get('/api/v1/firmware/image', dependencies=[Depends(auth('INGEST_TOKEN'))])
+def device_firmware_image(sha256: str | None = Query(default=None, pattern=r'^[0-9a-f]{64}$')):
+    return firmware_image(sha256)
+
+
+@app.get('/api/v1/firmware/download', dependencies=[Depends(auth('DASHBOARD_TOKEN'))])
+def download_firmware():
+    return firmware_image()
+
+
+def csv_safe(value):
+    value = '' if value is None else str(value)
+    return "'" + value if value.startswith(('\t', '\r', '\n')) or value.lstrip().startswith(('=', '+', '-', '@')) else value
+
+
+@app.get('/api/v1/export.csv', dependencies=[Depends(auth('DASHBOARD_TOKEN'))])
+def export_csv(collector_id: str | None = Query(default=None, pattern=ID)):
+    def rows():
+        buffer = io.StringIO()
+        writer = csv.writer(buffer)
+        writer.writerow(['received_at_utc', 'captured_at_utc', 'collector_id', 'printer_id',
+                         'boot_id', 'seq', 'name', 'model', 'host', 'online', 'error',
+                         'nozzle_c', 'bed_c', 'progress', 'filename', 'uptime_ms', 'data_json'])
+        yield buffer.getvalue()
+        buffer.seek(0); buffer.truncate(0)
+        with connect(streaming=True) as db:
+            if collector_id:
+                cursor = db.execute('SELECT * FROM samples WHERE collector_id=? ORDER BY received_at, rowid', (collector_id,))
+            else:
+                cursor = db.execute('SELECT * FROM samples ORDER BY received_at, rowid')
+            for row in cursor:
+                sample = json.loads(row['payload'])
+                objects = sample['data'].get('objects')
+                if not isinstance(objects, dict):
+                    objects = {}
+                def field(obj, key):
+                    value = objects.get(obj)
+                    return value.get(key) if isinstance(value, dict) else None
+                def stamp(value):
+                    return datetime.fromtimestamp(value, timezone.utc).isoformat() if value else ''
+                writer.writerow([stamp(row['received_at']), stamp(row['captured_at']),
+                    row['collector_id'], row['printer_id'], row['boot_id'], row['seq'],
+                    csv_safe(sample.get('name')), csv_safe(sample.get('model')),
+                    csv_safe(sample.get('host')), sample.get('online'), csv_safe(sample.get('error')),
+                    field('extruder', 'temperature'), field('heater_bed', 'temperature'),
+                    field('virtual_sdcard', 'progress'),
+                    csv_safe(field('print_stats', 'filename')), row['uptime_ms'],
+                    json.dumps(sample.get('data', {}), separators=(',', ':'))])
+                yield buffer.getvalue()
+                buffer.seek(0); buffer.truncate(0)
+    return StreamingResponse(rows(), media_type='text/csv; charset=utf-8',
+        headers={'Content-Disposition': 'attachment; filename="printfleet-telemetry.csv"'})
 
 
 @app.get('/')

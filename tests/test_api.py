@@ -1,4 +1,7 @@
 import importlib.util
+import csv
+import io
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -119,3 +122,35 @@ def test_ui_contains_no_cdn_or_credentials(client):
     assert 'https://cdn.' not in r.text
     assert 'frame-ancestors' in r.headers['content-security-policy']
     assert 'i' * 40 not in r.text
+
+
+def test_firmware_release_roles_and_persistence(client):
+    image = b'\xe9' + b'F' * 4095
+    assert client.post('/api/v1/firmware?version=0.3.0', content=image, headers=INGEST).status_code == 401
+    assert client.post('/api/v1/firmware?version=0.3.0', content=b'bad', headers=VIEW).status_code == 400
+    response = client.post('/api/v1/firmware?version=0.3.0', content=image, headers=VIEW)
+    assert response.status_code == 200
+    manifest = response.json()
+    assert manifest['sha256'] == hashlib.sha256(image).hexdigest()
+    assert client.get('/api/v1/firmware/manifest', headers=VIEW).status_code == 401
+    assert client.get('/api/v1/firmware/manifest', headers=INGEST).json() == manifest
+    assert client.get('/api/v1/firmware/image', headers=INGEST).content == image
+    assert client.get('/api/v1/firmware/download', headers=VIEW).content == image
+    assert client.post('/api/v1/firmware?version=too-large', content=b'\xe9' + b'X' * a.MAX_FIRMWARE, headers=VIEW).status_code == 413
+    assert client.get('/api/v1/firmware', headers=VIEW).json() == manifest
+    a.initialize()
+    assert client.get('/api/v1/firmware/manifest', headers=INGEST).json() == manifest
+
+
+def test_csv_export_excel_safe_and_authenticated(client):
+    s = {**sample(), 'name': '=SUM(1,2)'}
+    assert post(client, s).status_code == 200
+    assert client.get('/api/v1/export.csv').status_code == 401
+    response = client.get('/api/v1/export.csv', headers=VIEW)
+    assert response.status_code == 200
+    rows = list(csv.DictReader(io.StringIO(response.text)))
+    assert len(rows) == 1
+    assert rows[0]['name'] == "'=SUM(1,2)"
+    assert rows[0]['nozzle_c'] == '205.5'
+    assert rows[0]['printer_id'] == 'printer1'
+    assert len(list(csv.DictReader(io.StringIO(client.get('/api/v1/export.csv?collector_id=other', headers=VIEW).text)))) == 0

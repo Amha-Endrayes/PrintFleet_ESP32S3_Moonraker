@@ -139,7 +139,11 @@ The built-in addressable RGB LED uses deliberately low brightness: blinking blue
 
 ### Local OTA updates
 
-The first OTA-capable build needs a USB upload so the new partition table is installed. The NVS partition stays at `0x310000`; do not use **erase flash** when upgrading a board that already uses this layout. Back up NVS before the USB upload. In the local collector dashboard, open **Firmware**, choose the PlatformIO `firmware.bin`, and install it. The device writes the inactive slot, verifies the image, and reboots. **Boot previous slot** selects the other valid application image and reboots. Keep a known-good binary and a USB cable available: a build that cannot boot or connect cannot accept another network upload. The VPS update distribution is a later step; this release supports upload from the local dashboard.
+The first OTA-capable build needs a USB upload so the new partition table is installed. The NVS partition stays at `0x310000`. Leave flash erase disabled when upgrading a board that already uses this layout, and back up NVS before changing the partition table. Existing local OTA installations can install the first VPS-capable build through **Firmware → Install firmware** on the collector dashboard.
+
+On the VPS dashboard, sign in with the dashboard token and choose **Firmware releases**. Publish the PlatformIO `firmware.bin` with its matching firmware version. Publishing makes that image available on the persistent data volume. On the collector dashboard choose **Firmware → Check VPS release**, then **Install VPS release** when ready. The collector uses the configured VPS ingestion URL, ingest token, and TLS root CA. It verifies the download size and SHA-256 before booting the inactive slot. Keep a known-good binary to republish if needed. **Boot previous slot** is available on a reachable collector, and USB can recover a unit that cannot boot or connect.
+
+Use **Download CSV** on the VPS dashboard to export the retained samples for all printers. The CSV opens in Excel and includes UTC timestamps, printer details, temperatures, progress, and the original telemetry data as JSON. The export reflects the server's retention period.
 
 | Event | Behavior |
 | --- | --- |

@@ -9,6 +9,7 @@
 #include <Preferences.h>
 #include <Update.h>
 #include <esp_ota_ops.h>
+#include <mbedtls/sha256.h>
 #include <ArduinoJson.h>
 #include <esp32-hal-rgb-led.h>
 #include <esp_timer.h>
@@ -20,7 +21,7 @@
 
 constexpr int MAX_PRINTERS=12, QUEUE_DEPTH=24, RESPONSE_LIMIT=16384, SAMPLE_LIMIT=24576;
 constexpr size_t CONFIG_LIMIT=24000, SETTINGS_BODY_LIMIT=14000, PRINTER_BODY_LIMIT=2048;
-constexpr const char *FIRMWARE_VERSION="0.2.1-ota2";
+constexpr const char *FIRMWARE_VERSION="0.3.0-vps-ota";
 WebServer web(80);
 Preferences prefs;
 SemaphoreHandle_t guard;
@@ -37,6 +38,61 @@ uint64_t seq=0;
 uint32_t restartAt=0;
 bool otaUploadAllowed=false,otaUploadFinished=false;
 String otaUploadError;
+void configDoc(JsonDocument &d);
+String firmwareBase(const String &ingestUrl){
+  const String suffix="/api/v1/telemetry";
+  if(!ingestUrl.endsWith(suffix))return "";
+  return ingestUrl.substring(0,ingestUrl.length()-suffix.length());
+}
+bool firmwareRequest(const String &path,HTTPClient &http,WiFiClientSecure &client,String &ca,String &error){
+  JsonDocument c;configDoc(c);
+  String base=firmwareBase(c["vps_url"]|""),token=c["vps_token"]|"";
+  ca=c["root_ca"]|"";
+  if(base.isEmpty()||token.isEmpty()||ca.isEmpty()){error="Configure VPS URL, ingest token, and TLS root CA first";return false;}
+  if(time(nullptr)<1700000000){error="Waiting for network time";return false;}
+  client.setCACert(ca.c_str());client.setHandshakeTimeout(8);client.setTimeout(15);
+  http.setConnectTimeout(8000);http.setTimeout(15000);http.setReuse(false);
+  if(!http.begin(client,base+path)){error="Could not start HTTPS request";return false;}
+  http.addHeader("Authorization","Bearer "+token);
+  int code=http.GET();if(code!=200){error="VPS firmware request failed: "+String(code);http.end();return false;}
+  return true;
+}
+bool getFirmwareManifest(JsonDocument &manifest,String &error){
+  String ca;WiFiClientSecure client;HTTPClient http;
+  if(!firmwareRequest("/api/v1/firmware/manifest",http,client,ca,error))return false;
+  int size=http.getSize();
+  if(size<1||size>1024){error="Invalid VPS firmware manifest size";return false;}
+  String body=http.getString();http.end();
+  if(body.length()!=static_cast<unsigned>(size)||deserializeJson(manifest,body)){error="Invalid VPS firmware manifest";return false;}
+  String sha=manifest["sha256"]|"";
+  if(!manifest["version"].is<String>()||sha.length()!=64||!manifest["size"].is<int>()||(int)manifest["size"]<4096||(int)manifest["size"]>0x300000){error="Invalid VPS firmware metadata";return false;}
+  for(size_t i=0;i<sha.length();i++){
+    if(!strchr("0123456789abcdef",sha[i])){error="Invalid VPS firmware hash";return false;}
+  }
+  return true;
+}
+bool installVpsFirmware(JsonDocument &manifest,String &error){
+  String ca;WiFiClientSecure client;HTTPClient http;
+  if(!firmwareRequest("/api/v1/firmware/image?sha256="+manifest["sha256"].as<String>(),http,client,ca,error))return false;
+  int size=manifest["size"].as<int>();
+  if(http.getSize()!=size){error="Firmware size does not match manifest";http.end();return false;}
+  if(!Update.begin(size,U_FLASH)){error="Could not open inactive OTA slot";http.end();return false;}
+  mbedtls_sha256_context digest;mbedtls_sha256_init(&digest);mbedtls_sha256_starts_ret(&digest,0);
+  WiFiClient *stream=http.getStreamPtr();uint8_t chunk[2048];int remaining=size;
+  while(remaining>0){
+    size_t count=stream->readBytes(chunk,min(remaining,(int)sizeof(chunk)));
+    if(!count){error="Firmware download interrupted";break;}
+    mbedtls_sha256_update_ret(&digest,chunk,count);
+    if(Update.write(chunk,count)!=count){error="Firmware flash write failed";break;}
+    remaining-=count;
+  }
+  uint8_t hash[32];mbedtls_sha256_finish_ret(&digest,hash);mbedtls_sha256_free(&digest);
+  char hex[65];for(int i=0;i<32;i++)sprintf(hex+i*2,"%02x",hash[i]);hex[64]=0;
+  if(error.isEmpty() && String(hex)!=manifest["sha256"].as<String>())error="Firmware SHA-256 mismatch";
+  if(error.isEmpty() && !Update.end(false))error="Firmware image verification failed";
+  if(!error.isEmpty())Update.abort();
+  http.end();return error.isEmpty();
+}
 int statusLedPin=48;
 bool mdnsStarted=false;
 
@@ -410,6 +466,20 @@ void routes(){
     if(!running || !previous || esp_ota_get_partition_description(previous,&description)!=ESP_OK){errorSend(409,"No previous firmware available");return;}
     if(esp_ota_set_boot_partition(previous)!=ESP_OK){errorSend(500,"Could not select previous firmware");return;}
     JsonDocument result;result["restarting"]=true;result["slot"]=previous->label;result["version"]=description.version;sendDoc(200,result);restartAt=millis()+1000;
+  });
+  web.on("/api/ota/vps",HTTP_GET,[]{
+    if(!authorize())return;JsonDocument manifest;String error;
+    if(!getFirmwareManifest(manifest,error)){errorSend(502,error.c_str());return;}
+    manifest["current_version"]=FIRMWARE_VERSION;
+    manifest["update_available"]=manifest["version"].as<String>()!=FIRMWARE_VERSION;
+    sendDoc(200,manifest);
+  });
+  web.on("/api/ota/vps",HTTP_POST,[]{
+    if(!authorize(true))return;JsonDocument manifest;String error;
+    if(!getFirmwareManifest(manifest,error)){errorSend(502,error.c_str());return;}
+    if(!installVpsFirmware(manifest,error)){errorSend(502,error.c_str());return;}
+    JsonDocument result;result["installed"]=true;result["version"]=manifest["version"];result["restarting"]=true;
+    sendDoc(200,result);restartAt=millis()+1000;
   });
   web.onNotFound([]{errorSend(404,"Not found");});
 }
