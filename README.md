@@ -143,6 +143,8 @@ The first OTA-capable build needs a USB upload so the new partition table is ins
 
 On the VPS dashboard, sign in with the dashboard token and choose **Firmware releases**. Publish the PlatformIO `firmware.bin` with its matching firmware version. Publishing makes that image available on the persistent data volume. On the collector dashboard choose **Firmware → Check VPS release**, then **Install VPS release** when ready. The collector uses the configured VPS ingestion URL, ingest token, and TLS root CA. It verifies the download size and SHA-256 before booting the inactive slot. Keep a known-good binary to republish if needed. **Boot previous slot** is available on a reachable collector, and USB can recover a unit that cannot boot or connect.
 
+Both firmware panels show upload progress. The collector's Firmware panel displays the installed version and OTA slot. During a VPS install it shows bytes downloaded, verification, errors, and reboot status. The install starts only when an operator presses the button.
+
 Use **Download CSV** on the VPS dashboard to export the retained samples for all printers. The CSV opens in Excel and includes UTC timestamps, printer details, temperatures, progress, and the original telemetry data as JSON. The export reflects the server's retention period.
 
 | Event | Behavior |

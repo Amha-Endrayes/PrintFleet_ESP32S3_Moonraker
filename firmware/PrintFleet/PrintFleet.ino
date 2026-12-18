@@ -21,7 +21,7 @@
 
 constexpr int MAX_PRINTERS=12, QUEUE_DEPTH=24, RESPONSE_LIMIT=16384, SAMPLE_LIMIT=24576;
 constexpr size_t CONFIG_LIMIT=24000, SETTINGS_BODY_LIMIT=14000, PRINTER_BODY_LIMIT=2048;
-constexpr const char *FIRMWARE_VERSION="0.3.1-vps-ota";
+constexpr const char *FIRMWARE_VERSION="0.3.2-ota-progress";
 WebServer web(80);
 Preferences prefs;
 SemaphoreHandle_t guard;
@@ -38,7 +38,14 @@ uint64_t seq=0;
 uint32_t restartAt=0;
 bool otaUploadAllowed=false,otaUploadFinished=false;
 String otaUploadError;
+std::atomic<int> otaPhase{0}; // idle, checking, downloading, verifying, rebooting, error, local upload
+std::atomic<uint32_t> otaBytes{0},otaTotal{0};
+String otaResult;
 void configDoc(JsonDocument &d);
+void otaFail(const String &error){
+  xSemaphoreTake(guard,portMAX_DELAY);otaResult=error;xSemaphoreGive(guard);
+  otaPhase=5;
+}
 String firmwareBase(const String &ingestUrl){
   const String suffix="/api/v1/telemetry";
   if(!ingestUrl.endsWith(suffix))return "";
@@ -77,6 +84,7 @@ bool installVpsFirmware(JsonDocument &manifest,String &error){
   int size=manifest["size"].as<int>();
   if(http.getSize()!=size){error="Firmware size does not match manifest";http.end();return false;}
   if(!Update.begin(size,U_FLASH)){error="Could not open inactive OTA slot";http.end();return false;}
+  otaBytes=0;otaTotal=size;otaPhase=2;
   mbedtls_sha256_context digest;mbedtls_sha256_init(&digest);mbedtls_sha256_starts_ret(&digest,0);
   WiFiClient *stream=http.getStreamPtr();uint8_t chunk[2048];int remaining=size;
   uint32_t lastProgress=millis();
@@ -91,14 +99,25 @@ bool installVpsFirmware(JsonDocument &manifest,String &error){
     mbedtls_sha256_update_ret(&digest,chunk,count);
     if(Update.write(chunk,count)!=count){error="Firmware flash write failed";break;}
     remaining-=count;
+    otaBytes=size-remaining;
     lastProgress=millis();
   }
+  if(error.isEmpty())otaPhase=3;
   uint8_t hash[32];mbedtls_sha256_finish_ret(&digest,hash);mbedtls_sha256_free(&digest);
   char hex[65];for(int i=0;i<32;i++)sprintf(hex+i*2,"%02x",hash[i]);hex[64]=0;
   if(error.isEmpty() && String(hex)!=manifest["sha256"].as<String>())error="Firmware SHA-256 mismatch";
   if(error.isEmpty() && !Update.end(false))error="Firmware image verification failed";
   if(!error.isEmpty())Update.abort();
   http.end();return error.isEmpty();
+}
+void vpsOtaTask(void*){
+  JsonDocument manifest;String error;
+  if(!getFirmwareManifest(manifest,error)||!installVpsFirmware(manifest,error)){
+    otaFail(error);vTaskDelete(nullptr);return;
+  }
+  otaPhase=4;
+  restartAt=millis()+1800;
+  vTaskDelete(nullptr);
 }
 int statusLedPin=48;
 bool mdnsStarted=false;
@@ -452,17 +471,21 @@ void routes(){
     if(upload.status==UPLOAD_FILE_START){
       otaUploadAllowed=false;otaUploadFinished=false;otaUploadError="";
       if(!authorize(true)){otaUploadError="Unauthorized firmware upload";return;}
+      if(otaPhase.load()>=1 && otaPhase.load()<=4){otaUploadError="VPS update in progress";return;}
       const esp_partition_t *next=esp_ota_get_next_update_partition(nullptr);
       if(!next){otaUploadError="No inactive OTA slot";return;}
       if(!Update.begin(next->size,U_FLASH)){otaUploadError="Could not start firmware update";return;}
-      otaUploadAllowed=true;
+      otaUploadAllowed=true;otaPhase=6;otaBytes=0;otaTotal=upload.totalSize;
     }else if(upload.status==UPLOAD_FILE_WRITE && otaUploadAllowed){
-      if(Update.write(upload.buf,upload.currentSize)!=upload.currentSize){otaUploadError="Firmware write failed";Update.abort();otaUploadAllowed=false;}
+      if(Update.write(upload.buf,upload.currentSize)!=upload.currentSize){otaUploadError="Firmware write failed";Update.abort();otaUploadAllowed=false;otaPhase=5;}
+      else otaBytes+=upload.currentSize;
     }else if(upload.status==UPLOAD_FILE_END && otaUploadAllowed){
       if(!Update.end(true)){otaUploadError="Firmware verification failed";otaUploadAllowed=false;}
       else otaUploadFinished=true;
+      otaPhase=otaUploadFinished?4:5;
     }else if(upload.status==UPLOAD_FILE_ABORTED){
       if(otaUploadAllowed)Update.abort();otaUploadAllowed=false;otaUploadError="Upload interrupted";
+      otaPhase=5;
     }
   });
   web.on("/api/ota/rollback",HTTP_POST,[]{
@@ -482,11 +505,26 @@ void routes(){
     sendDoc(200,manifest);
   });
   web.on("/api/ota/vps",HTTP_POST,[]{
-    if(!authorize(true))return;JsonDocument manifest;String error;
-    if(!getFirmwareManifest(manifest,error)){errorSend(502,error.c_str());return;}
-    if(!installVpsFirmware(manifest,error)){errorSend(502,error.c_str());return;}
-    JsonDocument result;result["installed"]=true;result["version"]=manifest["version"];result["restarting"]=true;
-    sendDoc(200,result);restartAt=millis()+1000;
+    if(!authorize(true))return;
+    int phase=otaPhase.load();
+    if(phase>=1 && phase<=4 || phase==6){errorSend(409,"Firmware update already in progress");return;}
+    otaBytes=0;otaTotal=0;{Lock l;otaResult="";}otaPhase=1;
+    if(xTaskCreate(vpsOtaTask,"vps_ota",16384,nullptr,1,nullptr)!=pdPASS){
+      otaFail("Could not start update task");errorSend(500,"Could not start update task");return;
+    }
+    jsonSend(202,"{\"started\":true}");
+  });
+  web.on("/api/ota/progress",HTTP_GET,[]{
+    if(!authorize())return;
+    static const char *states[]={"idle","checking","downloading","verifying","rebooting","error","uploading"};
+    int phase=otaPhase.load();JsonDocument result;
+    result["state"]=states[phase>=0 && phase<=6?phase:0];
+    result["bytes"]=otaBytes.load();result["total"]=otaTotal.load();
+    result["version"]=FIRMWARE_VERSION;
+    const esp_partition_t *running=esp_ota_get_running_partition();
+    result["slot"]=running?running->label:"unknown";
+    {Lock l;result["error"]=otaResult;}
+    sendDoc(200,result);
   });
   web.onNotFound([]{errorSend(404,"Not found");});
 }
