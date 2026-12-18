@@ -1,5 +1,10 @@
+# PrintFleet N16R8: 16 MB flash. Arduino application upload address stays 0x10000.
+# Keep boot_app0/OTA metadata at 0xe000. Default NVS is moved AFTER the application.
+# Preferences and ESP-IDF locate the default NVS by its label "nvs", not its offset.
 # Name, Type, SubType, Offset, Size, Flags
-nvs, data, nvs, 0x9000, 0x10000,
-phy_init, data, phy, 0x19000, 0x1000,
-factory, app, factory, 0x20000, 0x300000,
-unused, data, spiffs, 0x320000, 0xE0000,
+reserved, data, 0x40, 0x9000, 0x5000,
+otadata, data, ota, 0xe000, 0x2000,
+app0, app, ota_0, 0x10000, 0x300000,
+nvs, data, nvs, 0x310000, 0x10000,
+app1, app, ota_1, 0x320000, 0x300000,
+unused, data, spiffs, 0x620000, 0x9E0000,

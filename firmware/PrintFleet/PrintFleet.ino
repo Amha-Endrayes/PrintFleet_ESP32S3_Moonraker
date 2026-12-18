@@ -5,8 +5,12 @@
 #include <WebServer.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
+#include <ESPmDNS.h>
 #include <Preferences.h>
+#include <Update.h>
+#include <esp_ota_ops.h>
 #include <ArduinoJson.h>
+#include <esp32-hal-rgb-led.h>
 #include <esp_timer.h>
 #include <esp_system.h>
 #include <atomic>
@@ -14,23 +18,58 @@
 #include <time.h>
 #include "web_ui.h"
 
-constexpr int MAX_PRINTERS=8, QUEUE_DEPTH=12, RESPONSE_LIMIT=16384, SAMPLE_LIMIT=24576;
+constexpr int MAX_PRINTERS=12, QUEUE_DEPTH=24, RESPONSE_LIMIT=16384, SAMPLE_LIMIT=24576;
+constexpr size_t CONFIG_LIMIT=24000, SETTINGS_BODY_LIMIT=14000, PRINTER_BODY_LIMIT=2048;
+constexpr const char *FIRMWARE_VERSION="0.2.0-ota1";
 WebServer web(80);
 Preferences prefs;
 SemaphoreHandle_t guard;
 QueueHandle_t outbox;
-String configText, collectorId, bootId, apName;
+String configText, collectorId, bootId, apName, ntpServer, deviceHostname;
+String configSaveError;
 String live[MAX_PRINTERS], liveId[MAX_PRINTERS], discoveries="[]", uploadError="Not configured";
 std::atomic<uint32_t> dropped{0}, uploaded{0}, uploadFailures{0};
+std::atomic<uint32_t> onlineMask{0};
+std::atomic<bool> cloudHealthy{false};
 std::atomic<bool> scanRequested{false}, scanRunning{false};
 std::atomic<uint32_t> scanDone{0}, scanTotal{0};
 uint64_t seq=0;
 uint32_t restartAt=0;
+bool otaUploadAllowed=false,otaUploadFinished=false;
+String otaUploadError;
+int statusLedPin=48;
+bool mdnsStarted=false;
 
 struct Lock { Lock(){xSemaphoreTake(guard,portMAX_DELAY);} ~Lock(){xSemaphoreGive(guard);} };
 String randomId(){ char b[33]; snprintf(b,sizeof(b),"%08lx%08lx%08lx%08lx",(unsigned long)esp_random(),(unsigned long)esp_random(),(unsigned long)esp_random(),(unsigned long)esp_random()); return b; }
 String copyConfig(){ Lock l; return configText; }
 void configDoc(JsonDocument &d){ deserializeJson(d,copyConfig()); }
+void startTimeSync(){
+  JsonDocument c;configDoc(c);ntpServer=c["ntp_host"]|"pool.ntp.org";
+  // Start SNTP only after the station is online. Some Arduino-ESP32/core and
+  // router combinations do not recover when configTime() runs before DHCP.
+  configTime(0,0,ntpServer.c_str(),"time.google.com","pool.ntp.org");
+  Serial.printf("NTP synchronization started: %s\n",ntpServer.c_str());
+}
+bool validHostname(const String &s){
+  if(!s.length()||s.length()>63||!isalnum((unsigned char)s[0])||!isalnum((unsigned char)s[s.length()-1]))return false;
+  for(size_t i=0;i<s.length();i++)if(!isalnum((unsigned char)s[i])&&s[i]!='-')return false;
+  return true;
+}
+enum class LedState:uint8_t { CONNECTING, FAULT, LAN, CLOUD };
+void updateStatusLed(){
+  LedState state=WiFi.status()!=WL_CONNECTED?LedState::CONNECTING:
+    onlineMask.load()==0?LedState::FAULT:cloudHealthy.load()?LedState::CLOUD:LedState::LAN;
+  bool phase=(millis()/500)%2,animated=state==LedState::CONNECTING||state==LedState::FAULT;
+  uint8_t signature=(uint8_t)state*2+(animated&&phase);
+  static uint8_t previous=255;if(signature==previous)return;previous=signature;
+  uint8_t r=0,g=0,b=0;
+  if(state==LedState::CONNECTING){if(phase)b=16;}
+  else if(state==LedState::FAULT){r=20;if(!phase)r=6;}
+  else if(state==LedState::LAN){r=18;g=10;}
+  else g=20;
+  neopixelWrite(statusLedPin,r,g,b);
+}
 void jsonSend(int code,const String &s){ web.sendHeader("Cache-Control","no-store"); web.send(code,"application/json",s); }
 void sendDoc(int code,const JsonDocument &d){String s;serializeJson(d,s);jsonSend(code,s);}
 void errorSend(int code,const char *message){JsonDocument d;d["error"]=message;sendDoc(code,d);}
@@ -41,12 +80,14 @@ bool authorize(bool mutation=false){
   return true;
 }
 bool saveConfig(JsonDocument &d){
-  String s;serializeJson(d,s);
-  if(s.length()>14000)return false;
-  {Lock l;if(s==configText)return true;}
+  size_t needed=measureJson(d);
+  if(needed>CONFIG_LIMIT){configSaveError="Configuration exceeds safe NVS capacity";return false;}
+  String s;
+  if(!s.reserve(needed+1) || serializeJson(d,s)!=needed){configSaveError="Not enough memory to serialize configuration";return false;}
+  {Lock l;if(s==configText){configSaveError="";return true;}}
   // A single NVS blob is replaced only on configuration changes.
-  if(prefs.putBytes("config",s.c_str(),s.length())!=s.length())return false;
-  {Lock l;configText=s;} return true;
+  if(prefs.putBytes("config",s.c_str(),s.length())!=s.length()){configSaveError="NVS write failed";return false;}
+  {Lock l;configText=s;}configSaveError="";return true;
 }
 bool safeText(const String &s,size_t n){return s.length()<=n && s.indexOf('\r')<0 && s.indexOf('\n')<0;}
 bool validHost(const String &s){
@@ -89,16 +130,16 @@ int printerRequest(const String &host,int port,const String &key,const String &p
   http.end();return code;
 }
 String urlEncode(const String &s){String o;const char *hex="0123456789ABCDEF";for(size_t i=0;i<s.length();i++){uint8_t c=s[i];if(isalnum(c)||c=='-'||c=='_'||c=='.'||c=='~')o+=(char)c;else{o+='%';o+=hex[c>>4];o+=hex[c&15];}}return o;}
-struct Runtime {String signature,objects,info,metadata,filename,proc;uint32_t next=0,refresh=0,failures=0,metaNext=0,procNext=0;};
+struct Runtime {String signature,objects,info,metadata,filename,proc;uint32_t next=0,nextUpload=0,refresh=0,failures=0,metaNext=0,procNext=0;};
 Runtime runtime[MAX_PRINTERS];
 
 void enqueue(String *s){
   if(!s){dropped++;return;}
   if(xQueueSend(outbox,&s,0)!=pdTRUE){delete s;dropped++;}
 }
-void pollPrinter(int slot,JsonObjectConst p,int interval){
+void pollPrinter(int slot,JsonObjectConst p,int interval,int uploadInterval){
   Runtime &r=runtime[slot];
-  String signature=p["id"].as<String>()+"|"+p["host"].as<String>()+"|"+String(p["port"].as<int>())+"|"+p["api_key"].as<String>();
+  String signature=p["id"].as<String>()+"|"+p["host"].as<String>()+"|"+String(p["port"].as<int>())+"|"+p["api_key"].as<String>()+"|"+String(interval)+"|"+String(uploadInterval);
   if(r.signature!=signature){r=Runtime();r.signature=signature;}
   uint32_t now=millis();if((int32_t)(now-r.next)<0)return;
   String host=p["host"], key=p["api_key"];int port=p["port"];
@@ -110,6 +151,7 @@ void pollPrinter(int slot,JsonObjectConst p,int interval){
   JsonObject data=sample["data"].to<JsonObject>();
   int code=printerRequest(host,port,key,"/server/info",reply);
   bool online=code==200;String failure;
+  if(online)onlineMask.fetch_or(1U<<slot);else onlineMask.fetch_and(~(1U<<slot));
   if(online){
     data["server"]=reply["result"];
     if((int32_t)(now-r.procNext)>=0){
@@ -175,7 +217,10 @@ void pollPrinter(int slot,JsonObjectConst p,int interval){
     if(encoded.length()>SAMPLE_LIMIT){sample["data"].clear();sample["error"]="Sample exceeded 24 KiB limit";encoded="";serializeJson(sample,encoded);}
   }
   {Lock l;live[slot]=encoded;liveId[slot]=p["id"].as<String>();}
-  enqueue(new(std::nothrow) String(encoded));
+  if((int32_t)(now-r.nextUpload)>=0){
+    enqueue(new(std::nothrow) String(encoded));
+    r.nextUpload=now+(uint32_t)uploadInterval*1000U;
+  }
   r.failures=online?0:min(r.failures+1,5U);
   uint32_t backoff=online?interval*1000U:min(60000U,interval*1000U*(1U<<r.failures));
   r.next=millis()+backoff+(esp_random()%300);
@@ -217,12 +262,13 @@ void discoveryTask(void*){
 void collectorTask(void*){
   for(;;){
     if(WiFi.status()==WL_CONNECTED){
-      JsonDocument c;configDoc(c);int i=0;
+      JsonDocument c;configDoc(c);int i=0;uint32_t activeMask=0;
       for(JsonObjectConst p:c["printers"].as<JsonArrayConst>()){
         if(i>=MAX_PRINTERS)break;
-        if(p["enabled"]|true)pollPrinter(i,p,c["poll_seconds"]|5);
+        if(p["enabled"]|true){activeMask|=1U<<i;pollPrinter(i,p,c["poll_seconds"]|5,c["upload_seconds"]|15);}
         i++;vTaskDelay(pdMS_TO_TICKS(20));
       }
+      onlineMask.fetch_and(activeMask);
     }
     vTaskDelay(pdMS_TO_TICKS(100));
   }
@@ -234,6 +280,7 @@ void uploaderTask(void*){
     if(!pending)continue;
     JsonDocument c;configDoc(c);String url=c["vps_url"]|"",token=c["vps_token"]|"",ca=c["root_ca"]|"";
     if(WiFi.status()!=WL_CONNECTED || url.isEmpty()||token.isEmpty()||ca.isEmpty()||time(nullptr)<1700000000){
+      cloudHealthy=false;
       {Lock l;uploadError=WiFi.status()!=WL_CONNECTED?"Wi-Fi disconnected":url.isEmpty()?"VPS URL not set":token.isEmpty()?"VPS ingest token not set":ca.isEmpty()?"TLS root CA not set":"Waiting for NTP time";}
       vTaskDelay(pdMS_TO_TICKS(1000));continue;
     }
@@ -250,9 +297,9 @@ void uploaderTask(void*){
       }
       http.end();
     }
-    if(ack){delete pending;pending=nullptr;uploaded++;retry=1000;{Lock l;uploadError="";}}
+    if(ack){delete pending;pending=nullptr;uploaded++;cloudHealthy=true;retry=1000;{Lock l;uploadError="";}}
     else{
-      uploadFailures++;{Lock l;uploadError="Upload failed: "+String(code)+(code==200?" (invalid acknowledgement)":"");}
+      uploadFailures++;cloudHealthy=false;{Lock l;uploadError="Upload failed: "+String(code)+(code==200?" (invalid acknowledgement)":"");}
       // A permanent schema/body rejection is visible and cannot block every later sample.
       if(code==400||code==413||code==422){delete pending;pending=nullptr;dropped++;}
       vTaskDelay(pdMS_TO_TICKS(retry+esp_random()%500));retry=min(retry*2,60000U);
@@ -265,7 +312,11 @@ void routes(){
   web.on("/",HTTP_GET,[]{if(authorize()){web.sendHeader("Cache-Control","no-store");web.send_P(200,"text/html",INDEX_HTML);}});
   web.on("/api/status",HTTP_GET,[]{
     if(!authorize())return;JsonDocument d,c;configDoc(c);
-    d["collector_id"]=collectorId;d["ip"]=WiFi.localIP().toString();d["wifi"]=WiFi.status()==WL_CONNECTED;
+    d["collector_id"]=collectorId;d["hostname"]=deviceHostname;d["ip"]=WiFi.localIP().toString();d["wifi"]=WiFi.status()==WL_CONNECTED;
+    d["firmware_version"]=FIRMWARE_VERSION;
+    const esp_partition_t *running=esp_ota_get_running_partition();
+    d["ota_slot"]=running?running->label:"unknown";
+    d["max_printers"]=MAX_PRINTERS;d["config_bytes"]=copyConfig().length();
     d["heap"]=ESP.getFreeHeap();d["psram"]=ESP.getPsramSize();d["uptime_s"]=(uint64_t)(esp_timer_get_time()/1000000);
     d["queued"]=uxQueueMessagesWaiting(outbox);d["uploaded"]=uploaded.load();d["dropped"]=dropped.load();d["upload_failures"]=uploadFailures.load();
     d["clock_synced"]=time(nullptr)>1700000000;d["scan_running"]=scanRunning.load();d["scan_done"]=scanDone.load();d["scan_total"]=scanTotal.load();
@@ -289,19 +340,22 @@ void routes(){
   });
   web.on("/api/settings",HTTP_POST,[]{
     if(!authorize(true))return;
-    if(web.arg("plain").length()>14000){errorSend(413,"Settings too large");return;}
+    if(web.arg("plain").length()>SETTINGS_BODY_LIMIT){errorSend(413,"Settings too large");return;}
     JsonDocument input,c;if(deserializeJson(input,web.arg("plain"))){errorSend(400,"Invalid JSON");return;}configDoc(c);
-    for(const char *k:{"ssid","vps_url","root_ca","ntp_host"})if(input[k].is<String>())c[k]=input[k];
+    for(const char *k:{"ssid","hostname","vps_url","root_ca","ntp_host"})if(input[k].is<String>())c[k]=input[k];
     for(const char *k:{"wifi_password","vps_token","admin_password"})if(input[k].is<String>() && input[k].as<String>().length())c[k]=input[k];
     if(input["poll_seconds"].is<int>())c["poll_seconds"]=input["poll_seconds"];
+    if(input["upload_seconds"].is<int>())c["upload_seconds"]=input["upload_seconds"];
     if(input["scan_port"].is<int>())c["scan_port"]=input["scan_port"];
+    if(input["rgb_led_pin"].is<int>())c["rgb_led_pin"]=input["rgb_led_pin"];
     String url=c["vps_url"]|"",ca=c["root_ca"]|"";
     bool urlOK=url.isEmpty()||(url.startsWith("https://") && url.indexOf('@')<0 && url.indexOf('?')<0 && url.indexOf('#')<0 && safeText(url,512));
-    if(!urlOK || !safeText(c["ssid"].as<String>(),32) || String(c["wifi_password"]|"").length()>63 || !safeText(c["vps_token"].as<String>(),256) || String(c["admin_password"]|"").length()<12 || String(c["admin_password"]|"").length()>63 || !validHost(c["ntp_host"].as<String>()) || (int)c["poll_seconds"]<2 || (int)c["poll_seconds"]>300 || (int)c["scan_port"]<1 || (int)c["scan_port"]>65535 || ca.length()>8000 || (ca.length() && (ca.indexOf("-----BEGIN CERTIFICATE-----")<0 || ca.indexOf("-----END CERTIFICATE-----")<0))){errorSend(400,"Invalid settings: check field limits and HTTPS/CA");return;}
-    if(!saveConfig(c)){errorSend(500,"Could not save configuration");return;}jsonSend(200,"{\"saved\":true,\"restart_required\":true}");
+    int ledPin=c["rgb_led_pin"]|48;
+    if(!urlOK || !safeText(c["ssid"].as<String>(),32) || !validHostname(c["hostname"].as<String>()) || String(c["wifi_password"]|"").length()>63 || !safeText(c["vps_token"].as<String>(),256) || String(c["admin_password"]|"").length()<12 || String(c["admin_password"]|"").length()>63 || !validHost(c["ntp_host"].as<String>()) || (int)c["poll_seconds"]<2 || (int)c["poll_seconds"]>300 || (int)c["upload_seconds"]<2 || (int)c["upload_seconds"]>3600 || (int)c["scan_port"]<1 || (int)c["scan_port"]>65535 || (ledPin!=38 && ledPin!=48) || ca.length()>8000 || (ca.length() && (ca.indexOf("-----BEGIN CERTIFICATE-----")<0 || ca.indexOf("-----END CERTIFICATE-----")<0))){errorSend(400,"Invalid settings: check hostname, intervals, LED pin, and HTTPS/CA");return;}
+    if(!saveConfig(c)){errorSend(507,configSaveError.c_str());return;}jsonSend(200,"{\"saved\":true,\"restart_required\":true}");
   });
   web.on("/api/printers",HTTP_POST,[]{
-    if(!authorize(true))return;if(web.arg("plain").length()>2048){errorSend(413,"Too large");return;}
+    if(!authorize(true))return;if(web.arg("plain").length()>PRINTER_BODY_LIMIT){errorSend(413,"Too large");return;}
     JsonDocument p,c;if(deserializeJson(p,web.arg("plain"))){errorSend(400,"Invalid JSON");return;}configDoc(c);
     String host=p["host"]|"",name=p["name"]|"",model=p["model"]|"",id=p["id"]|"",key=p["api_key"]|"";
     int port=p["port"]|7125;
@@ -313,19 +367,50 @@ void routes(){
     }
     if(target.isNull()){
       if(!id.isEmpty()){errorSend(404,"Unknown printer ID");return;}
-      if(a.size()>=MAX_PRINTERS){errorSend(409,"Maximum eight printers per collector");return;}
+      if(a.size()>=MAX_PRINTERS){JsonDocument e;e["error"]="Maximum "+String(MAX_PRINTERS)+" printers per collector";sendDoc(409,e);return;}
       id=randomId();target=a.add<JsonObject>();target["api_key"]="";
     }
     target["id"]=id;target["host"]=host;target["port"]=port;target["name"]=name;target["model"]=model;target["enabled"]=p["enabled"]|true;
     if(key.length() || (p["clear_api_key"]|false))target["api_key"]=key;
-    if(!saveConfig(c)){errorSend(500,"NVS save failed");return;}jsonSend(200,"{\"saved\":true}");
+    if(!saveConfig(c)){errorSend(507,configSaveError.c_str());return;}jsonSend(200,"{\"saved\":true}");
   });
   web.on("/api/remove",HTTP_POST,[]{
     if(!authorize(true))return;JsonDocument p,c;if(deserializeJson(p,web.arg("plain"))){errorSend(400,"Invalid JSON");return;}configDoc(c);
-    JsonArray a=c["printers"].as<JsonArray>();for(size_t i=0;i<a.size();i++)if(a[i]["id"]==p["id"]){a.remove(i);if(saveConfig(c))jsonSend(200,"{\"removed\":true}");else errorSend(500,"NVS save failed");return;}errorSend(404,"Unknown printer");
+    JsonArray a=c["printers"].as<JsonArray>();for(size_t i=0;i<a.size();i++)if(a[i]["id"]==p["id"]){a.remove(i);if(saveConfig(c))jsonSend(200,"{\"removed\":true}");else errorSend(507,configSaveError.c_str());return;}errorSend(404,"Unknown printer");
   });
   web.on("/api/scan",HTTP_POST,[]{if(authorize(true)){scanRequested=true;jsonSend(202,"{\"started\":true}");}});
   web.on("/api/restart",HTTP_POST,[]{if(authorize(true)){jsonSend(200,"{\"restarting\":true}");restartAt=millis()+1000;}});
+  web.on("/api/ota",HTTP_POST,[]{
+    if(!authorize(true))return;
+    if(!otaUploadAllowed || !otaUploadFinished){errorSend(400,otaUploadError.length()?otaUploadError.c_str():"No firmware uploaded");return;}
+    jsonSend(200,"{\"installed\":true,\"restarting\":true}");restartAt=millis()+1000;
+  },[]{
+    HTTPUpload &upload=web.upload();
+    if(upload.status==UPLOAD_FILE_START){
+      otaUploadAllowed=false;otaUploadFinished=false;otaUploadError="";
+      if(!authorize(true)){otaUploadError="Unauthorized firmware upload";return;}
+      const esp_partition_t *next=esp_ota_get_next_update_partition(nullptr);
+      if(!next){otaUploadError="No inactive OTA slot";return;}
+      if(!Update.begin(next->size,U_FLASH)){otaUploadError="Could not start firmware update";return;}
+      otaUploadAllowed=true;
+    }else if(upload.status==UPLOAD_FILE_WRITE && otaUploadAllowed){
+      if(Update.write(upload.buf,upload.currentSize)!=upload.currentSize){otaUploadError="Firmware write failed";Update.abort();otaUploadAllowed=false;}
+    }else if(upload.status==UPLOAD_FILE_END && otaUploadAllowed){
+      if(!Update.end(true)){otaUploadError="Firmware verification failed";otaUploadAllowed=false;}
+      else otaUploadFinished=true;
+    }else if(upload.status==UPLOAD_FILE_ABORTED){
+      if(otaUploadAllowed)Update.abort();otaUploadAllowed=false;otaUploadError="Upload interrupted";
+    }
+  });
+  web.on("/api/ota/rollback",HTTP_POST,[]{
+    if(!authorize(true))return;
+    const esp_partition_t *running=esp_ota_get_running_partition();
+    const esp_partition_t *previous=esp_ota_get_next_update_partition(nullptr);
+    esp_app_desc_t description;
+    if(!running || !previous || esp_ota_get_partition_description(previous,&description)!=ESP_OK){errorSend(409,"No previous firmware available");return;}
+    if(esp_ota_set_boot_partition(previous)!=ESP_OK){errorSend(500,"Could not select previous firmware");return;}
+    JsonDocument result;result["restarting"]=true;result["slot"]=previous->label;result["version"]=description.version;sendDoc(200,result);restartAt=millis()+1000;
+  });
   web.onNotFound([]{errorSend(404,"Not found");});
 }
 void setup(){
@@ -338,21 +423,34 @@ void setup(){
   collectorId=prefs.getString("collector","");if(collectorId.isEmpty()){collectorId=randomId();prefs.putString("collector",collectorId);}
   bootId=randomId();
   size_t bytes=prefs.getBytesLength("config");
-  if(bytes && bytes<=14000){char *buf=(char*)malloc(bytes+1);if(buf){if(prefs.getBytes("config",buf,bytes)==bytes){buf[bytes]=0;configText=buf;}free(buf);}}
+  bool loaded=!bytes;
+  if(bytes>CONFIG_LIMIT){Serial.printf("Stored configuration is unexpectedly large (%u bytes); preserving NVS and stopping.\n",(unsigned)bytes);while(true)delay(1000);}
+  if(bytes){char *buf=(char*)malloc(bytes+1);if(buf){if(prefs.getBytes("config",buf,bytes)==bytes){buf[bytes]=0;configText=buf;loaded=true;}free(buf);}}
+  if(!loaded){Serial.println("Could not read stored configuration; preserving NVS and stopping.");while(true)delay(1000);}
   JsonDocument c;
-  if(deserializeJson(c,configText)||!c["admin_password"].is<String>()){
+  DeserializationError configError=deserializeJson(c,configText);
+  if(bytes && (configError||!c["admin_password"].is<String>())){Serial.println("Stored configuration is invalid; preserving NVS and stopping.");while(true)delay(1000);}
+  if(!bytes){
     c.clear();c["admin_password"]=randomId().substring(0,16);c["ssid"]="";c["wifi_password"]="";
     c["vps_url"]="";c["vps_token"]="";c["root_ca"]="";c["ntp_host"]="pool.ntp.org";c["poll_seconds"]=5;c["scan_port"]=7125;c["printers"].to<JsonArray>();
     if(!saveConfig(c)){Serial.println("NVS write failed");while(true)delay(1000);}
   }
+  // Add new settings without clearing or replacing any existing credentials,
+  // printer definitions, tokens, or certificates stored in the NVS blob.
+  bool migrated=false;
+  if(!c["hostname"].is<String>()){c["hostname"]="printfleet-"+collectorId.substring(0,6);migrated=true;}
+  if(!c["upload_seconds"].is<int>()){c["upload_seconds"]=c["poll_seconds"]|5;migrated=true;}
+  if(!c["rgb_led_pin"].is<int>()){c["rgb_led_pin"]=48;migrated=true;}
+  if(migrated && !saveConfig(c)){Serial.println("Configuration migration failed");while(true)delay(1000);}
+  deviceHostname=c["hostname"].as<String>();if(!validHostname(deviceHostname))deviceHostname="printfleet-"+collectorId.substring(0,6);
+  statusLedPin=c["rgb_led_pin"]|48;neopixelWrite(statusLedPin,0,0,0);
   Serial.printf("\nPrintFleet admin / %s\n",c["admin_password"].as<const char*>());
-  WiFi.persistent(false);WiFi.mode(WIFI_AP_STA);WiFi.setHostname("printfleet");WiFi.setAutoReconnect(true);WiFi.setSleep(false);
+  WiFi.persistent(false);WiFi.mode(WIFI_AP_STA);WiFi.setHostname(deviceHostname.c_str());WiFi.setAutoReconnect(true);WiFi.setSleep(false);
   if(String(c["ssid"]|"").length())WiFi.begin(c["ssid"].as<const char*>(),c["wifi_password"].as<const char*>());
   apName="PrintFleet-"+collectorId.substring(0,6);
   // Setup AP stays available until STA connects; reopens after a 30-second outage.
   WiFi.softAP(apName.c_str(),c["admin_password"].as<const char*>());
   Serial.printf("Setup Wi-Fi %s; password is admin password; open http://192.168.4.1\n",apName.c_str());
-  configTime(0,0,c["ntp_host"].as<const char*>());
   routes();web.begin();
   if(xTaskCreate(collectorTask,"collector",16384,nullptr,1,nullptr)!=pdPASS ||
      xTaskCreate(uploaderTask,"uploader",12288,nullptr,1,nullptr)!=pdPASS ||
@@ -360,17 +458,27 @@ void setup(){
 }
 void loop(){
   web.handleClient();
-  static uint32_t disconnectedAt=0,lastReconnect=0;static bool ap=true,wasConnected=false;
+  static uint32_t disconnectedAt=0,lastReconnect=0,lastNtpAttempt=0;static bool ap=true,wasConnected=false;
   bool connected=WiFi.status()==WL_CONNECTED;
   if(connected){
-    if(!wasConnected){Serial.printf("LAN dashboard: http://%s\n",WiFi.localIP().toString().c_str());scanRequested=true;}
+    if(!wasConnected){
+      Serial.printf("LAN dashboard: http://%s\n",WiFi.localIP().toString().c_str());scanRequested=true;
+      if(mdnsStarted)MDNS.end();mdnsStarted=MDNS.begin(deviceHostname.c_str());
+      if(mdnsStarted){MDNS.addService("http","tcp",80);Serial.printf("mDNS dashboard: http://%s.local\n",deviceHostname.c_str());}
+      startTimeSync();lastNtpAttempt=millis();
+    }else if(time(nullptr)<1700000000 && millis()-lastNtpAttempt>=30000){
+      startTimeSync();lastNtpAttempt=millis();
+    }
     disconnectedAt=0;if(ap){WiFi.softAPdisconnect(true);ap=false;}
   }else{
+    cloudHealthy=false;onlineMask=0;
+    if(wasConnected && mdnsStarted){MDNS.end();mdnsStarted=false;}
     if(!disconnectedAt)disconnectedAt=millis();
     if(millis()-disconnectedAt>30000 && !ap){JsonDocument c;configDoc(c);WiFi.softAP(apName.c_str(),c["admin_password"].as<const char*>());ap=true;}
     if(millis()-lastReconnect>15000){lastReconnect=millis();WiFi.reconnect();}
   }
   wasConnected=connected;
+  updateStatusLed();
   if(restartAt && (int32_t)(millis()-restartAt)>=0)ESP.restart();
   delay(2);
 }

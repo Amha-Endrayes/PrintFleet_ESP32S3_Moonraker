@@ -1,6 +1,8 @@
-# PrintFleet v0.1.0
+# PrintFleet — ESP32-S3 collector and local OTA
 
 Arduino-based ESP32-S3 Moonraker LAN collector, local web dashboard, and a Docker-ready Python VPS receiver with persistent SQLite storage and a history dashboard.
+
+**Boot-loop fix for old v0.1.0 boards:** the old custom table placed the app at `0x20000`; this table places it at Arduino's `0x10000` address and moves the 64 KiB NVS after the app. See `BOOT_FIX_N16R8.md` before migrating an old board. Boards already using NVS at `0x310000` can add OTA without a full-flash erase. Back up NVS before changing a partition table.
 
 **Status:** initial implementation for bench validation, not a field-qualified release. See `VALIDATION.md` for checks actually run. No printer-control commands are exposed. Test on one printer before expanding the fleet.
 
@@ -8,12 +10,13 @@ Arduino-based ESP32-S3 Moonraker LAN collector, local web dashboard, and a Docke
 
 | Component | Capability |
 | --- | --- |
-| ESP32-S3 | Up to eight printers, dynamic Klipper object discovery, bounded HTTP polling, authenticated local UI |
+| ESP32-S3 | Up to twelve printers, dynamic Klipper object discovery, bounded HTTP polling, authenticated local UI |
 | Discovery | Scans the connected IPv4 subnet on a configurable port; identifies Moonraker by API fields; protected services shown as unverified candidates |
 | Manual setup | IP address or LAN DNS hostname, port, API key, display name, model label, enable/disable, edit, remove |
 | Live telemetry | Available temperatures/targets/power, print state, progress, filename, durations, filament use, positions, fan, sensors, MCU/system status, and other runtime objects |
 | Supplementary data | Moonraker server info, Klipper info, current G-code metadata, optional host process statistics |
 | Local dashboard | Printer cards, live temperature charts, raw JSON inspector, Wi-Fi/VPS/settings forms, scan progress and delivery counters |
+| Device status | Low-brightness addressable RGB LED states, configurable DevKitC LED pin, DHCP hostname, and mDNS `.local` name |
 | Persistence | NVS stores only configuration and the collector ID. Telemetry never goes to NVS or a local flash filesystem |
 | VPS | Bearer-authenticated ingest, duplicate suppression, observation ordering, raw JSON storage, historical temperature/progress buckets, independent read token |
 | Deployment | Compose, Dockerfile, persistent volume, health check, non-root container, limited logs, Dokploy instructions |
@@ -36,10 +39,10 @@ Use an **ESP32-S3 with PSRAM**, preferably an **N8R8 or N16R8 module (8 MB PSRAM
 2. Install **ArduinoJson 7.3.1** in Library Manager. Wi-Fi, WebServer, HTTPClient, WiFiClientSecure, Preferences, and FreeRTOS are supplied by the ESP32 core.
 3. Open `firmware/PrintFleet/PrintFleet.ino`. Keep `web_ui.h` and `partitions.csv` in the same sketch folder.
 4. Select your exact ESP32-S3 board, correct physical flash size, and its matching PSRAM type. N8R8 commonly uses **OPI PSRAM**; follow your board's specification. Enable USB CDC On Boot if using native USB serial.
-5. The supplied custom `partitions.csv` reserves **64 KiB NVS**, a **3 MiB application**, and uses only the first 4 MiB of flash. Keep it in the sketch folder; Arduino-ESP32 supports a sketch-local partition CSV. Choose a Tools > Partition Scheme with at least a 3 MiB app budget so the IDE's size check is consistent. Do not replace the custom CSV with a small-NVS default. Configuration is stored as an NVS **blob**, avoiding the NVS string length limit.
+5. The N16R8 custom `partitions.csv` targets **16 MiB flash**, reserves **64 KiB NVS** at `0x310000`, and provides two **3 MiB OTA application slots** at `0x10000` and `0x320000`. The reserved region before the application uses custom data subtype `0x40`; default NVS is located by the `nvs` label. Keep the CSV in the sketch folder; Arduino-ESP32 supports a sketch-local partition CSV. Choose a Tools > Partition Scheme with at least a 3 MiB app budget so the IDE's size check is consistent. Do not replace the custom CSV with a small-NVS default. Configuration is stored as an NVS **blob**, avoiding the NVS string length limit.
 6. Compile and upload. Open Serial Monitor at **115200 baud**.
 
-The optional `platformio.ini` pins the Espressif32 platform, Arduino core, and ArduinoJson for a repeatable reference compile. Its board configuration targets S3 DevKitC with OPI PSRAM; adapt board and memory type for different modules. It is still the same Arduino sketch, not a separate firmware implementation.
+The optional `platformio.ini` pins the Espressif32 platform, Arduino core, and ArduinoJson for a repeatable reference compile. Its board configuration explicitly targets N16R8: 16 MB quad flash, QIO at 80 MHz, and OPI PSRAM. Adapt it before using other modules. It is still the same Arduino sketch, not a separate firmware implementation.
 
 ```bash
 python -m pip install platformio==6.1.18
@@ -121,13 +124,22 @@ In the collector's **Settings**, enter:
 | VPS ingest token | The exact `INGEST_TOKEN` from Dokploy |
 | TLS root CA | The trusted issuing **root** certificate in PEM format |
 | NTP hostname | `pool.ntp.org`, or your reachable local NTP server |
-| Poll interval | Start with 5 seconds; use 10–15 seconds for more printers |
+| Device hostname | A unique LAN name such as `printfleet-workshop1`; the dashboard is also advertised as `http://printfleet-workshop1.local` where mDNS is supported |
+| LAN poll interval | Start with 5 seconds; use 10–15 seconds for more printers |
+| VPS upload interval | How often each printer's latest sample is queued for the VPS, independently of LAN polling; allowed range is 2–3600 seconds |
+| RGB LED pin | GPIO48 for DevKitC-1 v1.0 (the project default), or GPIO38 for DevKitC-1 v1.1 |
 
 Obtain the root certificate from the issuing CA's official repository, or export the root from your browser's verified certificate chain in Base-64/PEM format. Paste the `BEGIN CERTIFICATE` / `END CERTIFICATE` block. Do not paste a private key or use an arbitrary downloaded certificate. The server leaf certificate is not a durable root CA. Multiple PEM roots can be pasted within the 8,000-character setting limit for a planned CA transition. CA/root changes require updating this setting. The code never calls `setInsecure()`.
 
 Network time must synchronize before HTTPS uploads. The ESP32 needs outbound DNS, NTP (normally UDP 123), HTTPS to your VPS, and LAN HTTP to the printers. Collection continues while waiting for NTP; samples without valid UTC use `captured_at: null`, and the VPS uses receipt time for those samples. `uptime_ms` and `boot_id` remain available.
 
+The built-in addressable RGB LED uses deliberately low brightness: blinking blue means Wi-Fi is connecting, pulsing red means no configured printer is currently reachable, steady yellow means at least one LAN printer is reachable but the VPS has not acknowledged delivery, and steady green means LAN telemetry and VPS delivery are both healthy. Espressif documents the LED on GPIO48 for DevKitC-1 v1.0 and GPIO38 for v1.1; select the matching revision in Settings and restart. Existing installations gain these settings through a non-destructive NVS migration that retains credentials, printer definitions, tokens, and certificates.
+
 ## 6. Reliability behavior
+
+### Local OTA updates
+
+The first OTA-capable build needs a USB upload so the new partition table is installed. The NVS partition stays at `0x310000`; do not use **erase flash** when upgrading a board that already uses this layout. Back up NVS before the USB upload. In the local collector dashboard, open **Firmware**, choose the PlatformIO `firmware.bin`, and install it. The device writes the inactive slot, verifies the image, and reboots. **Boot previous slot** selects the other valid application image and reboots. Keep a known-good binary and a USB cable available: a build that cannot boot or connect cannot accept another network upload. The VPS update distribution is a later step; this release supports upload from the local dashboard.
 
 | Event | Behavior |
 | --- | --- |
@@ -143,7 +155,9 @@ Network time must synchronize before HTTPS uploads. The ESP32 needs outbound DNS
 | Reboot/power loss | All unacknowledged RAM samples lost; no flash telemetry writes; boot ID changes |
 | VPS restarts | SQLite volume preserves history and latest state |
 
-There are **12 queued messages plus up to one in-flight message**. They are global to the collector, not per printer. This buffer is short: at 8 printers / 5-second intervals it represents only around 8 seconds of production, depending on request duration. A prolonged outage drops samples by design. Counters are per boot and cannot count RAM samples lost during an unexpected power loss. A RAM-only solution cannot provide lossless durable delivery across power cuts; add external FRAM/SD or an always-on LAN relay if that becomes a requirement.
+There are **24 queued messages plus up to one in-flight message**. They are global to the collector, not per printer. At 12 printers with a 5-second VPS upload interval, the queue holds roughly 10 seconds of production, depending on request duration and payload size. A prolonged outage drops samples by design. Counters are per boot and cannot count RAM samples lost during an unexpected power loss. A RAM-only solution cannot provide lossless durable delivery across power cuts; add external FRAM/SD or an always-on LAN relay if that becomes a requirement.
+
+The complete configuration remains one NVS blob so updates are atomic from the application's perspective. The safe serialized configuration limit is 24,000 bytes within the dedicated 64 KiB NVS partition; a deliberately worst-case 12-printer configuration using every field's maximum length is approximately 19.6 KiB. Firmware updates read the existing blob in place and never reset it merely because reading, parsing, or migration fails.
 
 For samples from the same boot, `seq` prevents delayed retries from replacing newer live state. With valid UTC across boots, observation time orders samples. Without valid clocks across boots, arrival order is the documented fallback. The raw record includes collector ID, printer ID, boot ID, sequence, UTC when known, monotonic uptime, Moonraker eventtime, errors, raw objects, and diagnostics. Credentials are never part of telemetry.
 
@@ -206,7 +220,7 @@ Run it on a computer on your LAN, allow TCP 7125 in the computer firewall, and a
 ```text
 firmware/PrintFleet/PrintFleet.ino  Arduino collector + HTTP configuration API
 firmware/PrintFleet/web_ui.h       Generated embedded dashboard
-firmware/PrintFleet/partitions.csv Enlarged NVS partition (configuration only)
+firmware/PrintFleet/partitions.csv Two OTA application slots and a 64 KiB NVS partition
 server/app.py                     FastAPI, SQLite ingest/history, token authorization
 server/static/index.html          Self-contained VPS dashboard
 server/Dockerfile                 Non-root Python container

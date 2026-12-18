@@ -1,12 +1,37 @@
 # Validation record — 25 October 2026
 
+## Local OTA verification — 18 December 2026
+
+On the user's ESP32-S3 N16R8 at COM3 and `10.133.132.163`, the 64 KiB NVS region and original 3 MiB app slot were read to ignored local recovery files before the USB migration. The revised partition table retained NVS at `0x310000` and added `ota_1` at `0x320000`. PlatformIO built the 1,027,456-byte binary, flashed the bootloader, table, OTA metadata, and `ota_0` without erasing NVS, and verified the written hashes. The collector ID and 2,617-byte configuration matched before and after reboot. A LAN HTTP firmware upload wrote `ota_1` and booted it; the rollback endpoint then booted `ota_0`. The final rebuilt dashboard image was uploaded again over LAN and booted from `ota_1`, with the same collector ID and configuration size. The tested binary and recovery reads are in `.pio/recovery/` and excluded from Git because NVS contains secrets. This test does not prove recovery from a completely unbootable future image; USB recovery remains available.
+
+## 12-printer capacity correction — 18 December 2026
+
+The firmware runtime capacity is now 12 printers and the global upload queue is 24 messages. The prior 14,000-byte serialized-configuration ceiling was a separate effective limit because the same NVS blob contains the TLS root CA, credentials, and all printer definitions. The safe ceiling is now 24,000 bytes inside the dedicated 64 KiB NVS partition.
+
+| Check | Result |
+| --- | --- |
+| Reference firmware compile/link | PASS — PlatformIO Espressif32 6.10.0 / Arduino-ESP32 2.0.17 |
+| Build size | PASS — flash 1,020,129 bytes of 3,145,728; static RAM 50,372 bytes of 327,680 |
+| Partition layout | PASS — 64 KiB labeled NVS, no overlap, within 16 MiB flash |
+| Synthetic maximum-field configuration | PASS — 12 printers fit below the 24,000-byte application ceiling; checked by `tools/check_fleet_capacity.py` |
+| Existing configuration preservation | Code-reviewed — unchanged JSON/NVS keys are read in place; read/parse/oversize failures stop without overwriting NVS |
+| Physical 10–12-printer soak test | NOT RUN — requires the user's fleet and should be observed for 24–72 hours |
+
+## v0.1.1 boot-layout correction
+
+The user reported ROM-only software-reset loops on an N16R8. Inspection found that v0.1.0's partition CSV used app offset `0x20000`, incompatible with the standard Arduino first-app upload address `0x10000`. The initial PlatformIO compile and partition generation did not validate Arduino IDE's upload placement.
+
+The corrected CSV uses `app0` at `0x10000`, OTA metadata at `0xe000`, and moves 64 KiB default NVS to `0x310000`, after the app. The PlatformIO configuration now explicitly sets 16 MB flash / QIO / OPI PSRAM. The C++ firmware and web application are unchanged. Table alignment, overlap, end-of-flash bounds, and label lookup are checked by `tools/check_partition_layout.py`. This layout still requires a real upload and boot on the user's board; the reported log alone cannot establish the sole reset cause.
+
+## Original v0.1.0 checks (historical, not a physical boot test)
+
 This is an initial implementation intended for bench validation. It has not been connected to a physical ESP32-S3 or Creality printer in this environment.
 
 | Check | Result |
 | --- | --- |
 | Reference firmware compile/link | PASS — PlatformIO Espressif32 6.10.0, Arduino-ESP32 2.0.17, ArduinoJson 7.3.1, ESP32-S3 DevKitC target with OPI PSRAM overrides |
 | Build size | Flash 978,841 bytes / 3,145,728-byte app partition; static RAM 47,300 / 327,680 bytes. Runtime allocations and task stacks are additional |
-| Custom partition table generation | PASS — supplied 64 KiB NVS / 3 MiB application table accepted by ESP32 build tools |
+| Original custom partition generation | Generated successfully, but **incorrect for standard Arduino upload**: app offset was `0x20000`. Superseded by v0.1.1 |
 | Backend automated integration tests | PASS — 8 tests |
 | Clean Python environment install | PASS — requirements installed independently; `pip check` reports no broken dependencies |
 | Actual HTTP service smoke test | PASS — uvicorn startup, health, ingest acknowledgment, repeated-message deduplication, authenticated latest-state read |
