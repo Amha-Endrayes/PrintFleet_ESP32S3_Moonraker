@@ -21,7 +21,7 @@
 
 constexpr int MAX_PRINTERS=12, QUEUE_DEPTH=24, RESPONSE_LIMIT=16384, SAMPLE_LIMIT=24576;
 constexpr size_t CONFIG_LIMIT=24000, SETTINGS_BODY_LIMIT=14000, PRINTER_BODY_LIMIT=2048;
-constexpr const char *FIRMWARE_VERSION="0.3.2-ota-progress";
+constexpr const char *FIRMWARE_VERSION="0.3.3-fleet-roster";
 WebServer web(80);
 Preferences prefs;
 SemaphoreHandle_t guard;
@@ -219,7 +219,7 @@ void enqueue(String *s){
   if(!s){dropped++;return;}
   if(xQueueSend(outbox,&s,0)!=pdTRUE){delete s;dropped++;}
 }
-void pollPrinter(int slot,JsonObjectConst p,int interval,int uploadInterval){
+void pollPrinter(int slot,JsonObjectConst p,JsonDocument &config,int interval,int uploadInterval){
   Runtime &r=runtime[slot];
   String signature=p["id"].as<String>()+"|"+p["host"].as<String>()+"|"+String(p["port"].as<int>())+"|"+p["api_key"].as<String>()+"|"+String(interval)+"|"+String(uploadInterval);
   if(r.signature!=signature){r=Runtime();r.signature=signature;}
@@ -229,6 +229,10 @@ void pollPrinter(int slot,JsonObjectConst p,int interval,int uploadInterval){
   sample["schema_version"]=1;sample["collector_id"]=collectorId;sample["boot_id"]=bootId;
   sample["seq"]=++seq;sample["printer_id"]=p["id"];sample["name"]=p["name"];sample["model"]=p["model"];
   sample["host"]=host;sample["uptime_ms"]=(uint64_t)(esp_timer_get_time()/1000);
+  sample["upload_seconds"]=uploadInterval;
+  JsonArray ids=sample["printer_ids"].to<JsonArray>();
+  for(JsonObjectConst configured:config["printers"].as<JsonArrayConst>())
+    if(configured["enabled"]|true)ids.add(configured["id"].as<String>());
   time_t utc=time(nullptr);if(utc>1700000000)sample["captured_at"]=(int64_t)utc;else sample["captured_at"]=nullptr;
   JsonObject data=sample["data"].to<JsonObject>();
   int code=printerRequest(host,port,key,"/server/info",reply);
@@ -347,7 +351,7 @@ void collectorTask(void*){
       JsonDocument c;configDoc(c);int i=0;uint32_t activeMask=0;
       for(JsonObjectConst p:c["printers"].as<JsonArrayConst>()){
         if(i>=MAX_PRINTERS)break;
-        if(p["enabled"]|true){activeMask|=1U<<i;pollPrinter(i,p,c["poll_seconds"]|5,c["upload_seconds"]|15);}
+        if(p["enabled"]|true){activeMask|=1U<<i;pollPrinter(i,p,c,c["poll_seconds"]|5,c["upload_seconds"]|15);}
         i++;vTaskDelay(pdMS_TO_TICKS(20));
       }
       onlineMask.fetch_and(activeMask);

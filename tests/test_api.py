@@ -29,11 +29,12 @@ def client(tmp_path, monkeypatch):
 
 
 def sample(seq=1, **kwargs):
-    return dict(schema_version=1, collector_id='collector1', boot_id='boot1', seq=seq,
+    payload = dict(schema_version=1, collector_id='collector1', boot_id='boot1', seq=seq,
                 printer_id='printer1', captured_at=int(time.time()), uptime_ms=1000*seq,
                 name='Ender 5', model='Ender 5 Max', host='192.168.1.50', online=True,
                 data={'objects': {'extruder': {'temperature': 205.5}, 'heater_bed': {'temperature': 60},
-                                  'virtual_sdcard': {'progress': .25}, 'temperature_sensor chamber': {'temperature': 35}}}, **kwargs)
+                                  'virtual_sdcard': {'progress': .25}, 'temperature_sensor chamber': {'temperature': 35}}})
+    return payload | kwargs
 
 
 def post(c, s):
@@ -77,6 +78,42 @@ def test_reboot_sequence_and_collector_isolation(client):
     rows = client.get('/api/v1/printers', headers=VIEW).json()['printers']
     assert len(rows) == 2
     assert rows[0]['boot_id'] == 'boot2'
+
+
+def test_roster_hides_removed_printers_without_deleting_history(client):
+    first = sample(1, printer_ids=['printer1', 'printer2'], upload_seconds=120)
+    assert post(client, first).status_code == 200
+    second = sample(2, printer_id='printer2', printer_ids=['printer1', 'printer2'], upload_seconds=120)
+    assert post(client, second).status_code == 200
+    changed = sample(4, printer_ids=['printer1'], upload_seconds=120)
+    assert post(client, changed).status_code == 200
+    rows = client.get('/api/v1/printers', headers=VIEW).json()['printers']
+    assert [r['printer_id'] for r in rows] == ['printer1']
+    assert rows[0]['upload_seconds'] == 120
+    with a.connect() as db:
+        assert db.execute('SELECT COUNT(*) FROM samples').fetchone()[0] == 3
+        assert db.execute('SELECT COUNT(*) FROM latest').fetchone()[0] == 2
+    # A delayed retry from the old roster must not restore removed printers.
+    delayed = sample(3, printer_id='printer2', printer_ids=['printer1', 'printer2'], upload_seconds=120)
+    delayed['captured_at'] -= 100
+    assert post(client, delayed).status_code == 200
+    assert len(client.get('/api/v1/printers', headers=VIEW).json()['printers']) == 1
+
+
+def test_legacy_roster_excludes_abandoned_records(client):
+    assert post(client, sample(1, printer_id='removed')).status_code == 200
+    with a.connect() as db:
+        db.execute('UPDATE latest SET received_at=received_at-? WHERE printer_id=?', (3 * 86400, 'removed'))
+    assert post(client, sample(2)).status_code == 200
+    rows = client.get('/api/v1/printers', headers=VIEW).json()['printers']
+    assert [r['printer_id'] for r in rows] == ['printer1']
+
+
+def test_rejects_invalid_roster(client):
+    assert post(client, sample(printer_ids=['other'], upload_seconds=15)).status_code == 422
+    assert post(client, sample(printer_ids=['printer1', 'printer1'], upload_seconds=15)).status_code == 422
+    with a.connect() as db:
+        assert db.execute('SELECT COUNT(*) FROM samples').fetchone()[0] == 0
 
 
 def test_validation_and_byte_limits(client):

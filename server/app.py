@@ -49,6 +49,10 @@ def initialize():
           collector_id TEXT NOT NULL, printer_id TEXT NOT NULL, received_at INTEGER NOT NULL,
           captured_at INTEGER, payload TEXT NOT NULL,
           PRIMARY KEY(collector_id, printer_id));
+        CREATE TABLE IF NOT EXISTS collector_state (
+          collector_id TEXT PRIMARY KEY, boot_id TEXT NOT NULL, seq INTEGER NOT NULL,
+          captured_at INTEGER, received_at INTEGER NOT NULL,
+          printer_ids TEXT NOT NULL, upload_seconds INTEGER NOT NULL);
         ''')
 
 
@@ -134,6 +138,8 @@ class Sample(BaseModel):
     error: str = Field(default='', max_length=256)
     data: dict
     diagnostics: dict = Field(default_factory=dict)
+    printer_ids: list[str] | None = Field(default=None, max_length=12)
+    upload_seconds: int | None = Field(default=None, ge=2, le=3600)
 
 
 def save(sample):
@@ -145,6 +151,22 @@ def save(sample):
             sample.collector_id, sample.boot_id, sample.seq, sample.printer_id,
             sample.captured_at, sample.uptime_ms, now, encoded)).rowcount
         if inserted:
+            if sample.printer_ids is not None and sample.upload_seconds is not None:
+                if sample.printer_id not in sample.printer_ids or len(set(sample.printer_ids)) != len(sample.printer_ids) or any(not re.fullmatch(ID, p) for p in sample.printer_ids):
+                    raise HTTPException(422, 'Invalid printer roster')
+                state = db.execute('SELECT * FROM collector_state WHERE collector_id=?', (sample.collector_id,)).fetchone()
+                state_newer = state is None
+                if state is not None:
+                    if state['boot_id'] == sample.boot_id:
+                        state_newer = sample.seq > state['seq']
+                    elif sample.captured_at and state['captured_at']:
+                        state_newer = sample.captured_at >= state['captured_at']
+                    else:
+                        state_newer = True
+                if state_newer:
+                    db.execute('INSERT OR REPLACE INTO collector_state VALUES (?,?,?,?,?,?,?)', (
+                        sample.collector_id, sample.boot_id, sample.seq, sample.captured_at,
+                        now, json.dumps(sample.printer_ids), sample.upload_seconds))
             # Arrival time is not observation time: delayed retries must not regress live state.
             old = db.execute('SELECT payload FROM latest WHERE collector_id=? AND printer_id=?', (sample.collector_id, sample.printer_id)).fetchone()
             previous = json.loads(old['payload']) if old else None
@@ -178,9 +200,27 @@ def health():
 def printers():
     with connect() as db:
         rows = db.execute('SELECT * FROM latest ORDER BY collector_id, printer_id').fetchall()
+        states = {r['collector_id']: r for r in db.execute('SELECT * FROM collector_state').fetchall()}
     now = int(time.time())
-    return {'printers': [dict(json.loads(r['payload']), received_at=r['received_at'],
-        age_s=now - (r['captured_at'] or r['received_at'])) for r in rows]}
+    newest = {}
+    for r in rows:
+        newest[r['collector_id']] = max(newest.get(r['collector_id'], 0), r['received_at'])
+    visible = []
+    for r in rows:
+        state = states.get(r['collector_id'])
+        if state:
+            if r['printer_id'] not in json.loads(state['printer_ids']):
+                continue
+            interval = state['upload_seconds']
+        else:
+            # Legacy firmware did not send a roster. Hide records long abandoned
+            # relative to the collector's most recent sample, without deleting history.
+            if r['received_at'] < newest[r['collector_id']] - 86400:
+                continue
+            interval = 15
+        visible.append(dict(json.loads(r['payload']), received_at=r['received_at'],
+            age_s=max(0, now - r['received_at']), upload_seconds=interval))
+    return {'printers': visible}
 
 
 @app.get('/api/v1/history', dependencies=[Depends(auth('DASHBOARD_TOKEN'))])
