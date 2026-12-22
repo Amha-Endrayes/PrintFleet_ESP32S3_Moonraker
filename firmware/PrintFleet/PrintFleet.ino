@@ -21,7 +21,7 @@
 
 constexpr int MAX_PRINTERS=12, QUEUE_DEPTH=24, RESPONSE_LIMIT=16384, SAMPLE_LIMIT=24576;
 constexpr size_t CONFIG_LIMIT=24000, SETTINGS_BODY_LIMIT=14000, PRINTER_BODY_LIMIT=2048;
-constexpr const char *FIRMWARE_VERSION="0.3.3-fleet-roster";
+constexpr const char *FIRMWARE_VERSION="0.3.4-vps-diagnostics";
 WebServer web(80);
 Preferences prefs;
 SemaphoreHandle_t guard;
@@ -51,17 +51,60 @@ String firmwareBase(const String &ingestUrl){
   if(!ingestUrl.endsWith(suffix))return "";
   return ingestUrl.substring(0,ingestUrl.length()-suffix.length());
 }
+String normalizeCaPem(const String &input){
+  const String begin="-----BEGIN CERTIFICATE-----",end="-----END CERTIFICATE-----";
+  String output;int cursor=0,count=0;
+  while(cursor<(int)input.length()){
+    int first=input.indexOf(begin,cursor);
+    if(first<0){String trailing=input.substring(cursor);trailing.trim();if(trailing.length())return "";break;}
+    String leading=input.substring(cursor,first);leading.trim();if(leading.length())return "";
+    int last=input.indexOf(end,first+begin.length());if(last<0)return "";
+    String body;
+    for(int i=first+begin.length();i<last;i++){
+      char ch=input[i];
+      if(ch==' '||ch=='\r'||ch=='\n'||ch=='\t')continue;
+      if(!isalnum((unsigned char)ch)&&ch!='+'&&ch!='/'&&ch!='=')return "";
+      body+=ch;
+    }
+    if(body.length()<64||body.length()%4)return "";
+    output+=begin+'\n';
+    for(size_t i=0;i<body.length();i+=64)output+=body.substring(i,min(i+64,body.length()))+'\n';
+    output+=end+'\n';cursor=last+end.length();count++;
+  }
+  return count?output:"";
+}
+String vpsConnectionError(const String &url,WiFiClientSecure &client){
+  int start=url.indexOf("://");
+  if(start<0)return "Invalid VPS URL";
+  start+=3;
+  int end=url.indexOf('/',start);
+  String authority=end<0?url.substring(start):url.substring(start,end);
+  int colon=authority.lastIndexOf(':');
+  String host=colon<0?authority:authority.substring(0,colon);
+  uint16_t port=colon<0?443:(uint16_t)authority.substring(colon+1).toInt();
+  if(host.isEmpty()||port==0)return "Invalid VPS host or port";
+  IPAddress address;
+  if(!WiFi.hostByName(host.c_str(),address))return "VPS DNS lookup failed for "+host;
+  WiFiClient probe;
+  if(!probe.connect(address,port,4000))return "VPS TCP connection failed to "+address.toString()+":"+String(port);
+  probe.stop();
+  char detail[128]={0};
+  int tlsError=client.lastError(detail,sizeof(detail));
+  if(tlsError && tlsError!=-1)return "VPS TLS handshake failed ("+String(tlsError)+": "+String(detail)+")";
+  return "VPS TLS handshake failed or timed out; check root CA and device clock";
+}
 bool firmwareRequest(const String &path,HTTPClient &http,WiFiClientSecure &client,String &ca,String &error){
   JsonDocument c;configDoc(c);
   String base=firmwareBase(c["vps_url"]|""),token=c["vps_token"]|"";
-  ca=c["root_ca"]|"";
-  if(base.isEmpty()||token.isEmpty()||ca.isEmpty()){error="Configure VPS URL, ingest token, and TLS root CA first";return false;}
+  String configuredCa=c["root_ca"]|"";ca=normalizeCaPem(configuredCa);
+  if(base.isEmpty()||token.isEmpty()||configuredCa.isEmpty()){error="Configure VPS URL, ingest token, and TLS root CA first";return false;}
+  if(ca.isEmpty()){error="VPS TLS root CA is not a valid PEM certificate";return false;}
   if(time(nullptr)<1700000000){error="Waiting for network time";return false;}
   client.setCACert(ca.c_str());client.setHandshakeTimeout(8);client.setTimeout(15);
   http.setConnectTimeout(8000);http.setTimeout(15000);http.setReuse(false);
   if(!http.begin(client,base+path)){error="Could not start HTTPS request";return false;}
   http.addHeader("Authorization","Bearer "+token);
-  int code=http.GET();if(code!=200){error="VPS firmware request failed: "+String(code);http.end();return false;}
+  int code=http.GET();if(code!=200){error=code==-1?vpsConnectionError(base,client):"VPS firmware request failed: "+String(code);http.end();return false;}
   return true;
 }
 bool getFirmwareManifest(JsonDocument &manifest,String &error){
@@ -364,10 +407,10 @@ void uploaderTask(void*){
   for(;;){
     if(!pending)xQueueReceive(outbox,&pending,pdMS_TO_TICKS(500));
     if(!pending)continue;
-    JsonDocument c;configDoc(c);String url=c["vps_url"]|"",token=c["vps_token"]|"",ca=c["root_ca"]|"";
+    JsonDocument c;configDoc(c);String url=c["vps_url"]|"",token=c["vps_token"]|"",configuredCa=c["root_ca"]|"",ca=normalizeCaPem(configuredCa);
     if(WiFi.status()!=WL_CONNECTED || url.isEmpty()||token.isEmpty()||ca.isEmpty()||time(nullptr)<1700000000){
       cloudHealthy=false;
-      {Lock l;uploadError=WiFi.status()!=WL_CONNECTED?"Wi-Fi disconnected":url.isEmpty()?"VPS URL not set":token.isEmpty()?"VPS ingest token not set":ca.isEmpty()?"TLS root CA not set":"Waiting for NTP time";}
+      {Lock l;uploadError=WiFi.status()!=WL_CONNECTED?"Wi-Fi disconnected":url.isEmpty()?"VPS URL not set":token.isEmpty()?"VPS ingest token not set":configuredCa.isEmpty()?"TLS root CA not set":ca.isEmpty()?"TLS root CA is not a valid PEM certificate":"Waiting for NTP time";}
       vTaskDelay(pdMS_TO_TICKS(1000));continue;
     }
     WiFiClientSecure client;client.setCACert(ca.c_str());client.setHandshakeTimeout(8);
@@ -383,9 +426,11 @@ void uploaderTask(void*){
       }
       http.end();
     }
+    String connectionError;
+    if(code==-1)connectionError=vpsConnectionError(url,client);
     if(ack){delete pending;pending=nullptr;uploaded++;cloudHealthy=true;retry=1000;{Lock l;uploadError="";}}
     else{
-      uploadFailures++;cloudHealthy=false;{Lock l;uploadError="Upload failed: "+String(code)+(code==200?" (invalid acknowledgement)":"");}
+      uploadFailures++;cloudHealthy=false;{Lock l;uploadError=code==-1?connectionError:"Upload failed: "+String(code)+(code==200?" (invalid acknowledgement)":"");}
       // A permanent schema/body rejection is visible and cannot block every later sample.
       if(code==400||code==413||code==422){delete pending;pending=nullptr;dropped++;}
       vTaskDelay(pdMS_TO_TICKS(retry+esp_random()%500));retry=min(retry*2,60000U);
@@ -438,6 +483,11 @@ void routes(){
     bool urlOK=url.isEmpty()||(url.startsWith("https://") && url.indexOf('@')<0 && url.indexOf('?')<0 && url.indexOf('#')<0 && safeText(url,512));
     int ledPin=c["rgb_led_pin"]|48;
     if(!urlOK || !safeText(c["ssid"].as<String>(),32) || !validHostname(c["hostname"].as<String>()) || String(c["wifi_password"]|"").length()>63 || !safeText(c["vps_token"].as<String>(),256) || String(c["admin_password"]|"").length()<12 || String(c["admin_password"]|"").length()>63 || !validHost(c["ntp_host"].as<String>()) || (int)c["poll_seconds"]<2 || (int)c["poll_seconds"]>300 || (int)c["upload_seconds"]<2 || (int)c["upload_seconds"]>3600 || (int)c["scan_port"]<1 || (int)c["scan_port"]>65535 || (ledPin!=38 && ledPin!=48) || ca.length()>8000 || (ca.length() && (ca.indexOf("-----BEGIN CERTIFICATE-----")<0 || ca.indexOf("-----END CERTIFICATE-----")<0))){errorSend(400,"Invalid settings: check hostname, intervals, LED pin, and HTTPS/CA");return;}
+    if(ca.length()){
+      String normalized=normalizeCaPem(ca);
+      if(normalized.isEmpty()){errorSend(400,"Invalid TLS root CA certificate format");return;}
+      c["root_ca"]=normalized;
+    }
     if(!saveConfig(c)){errorSend(507,configSaveError.c_str());return;}jsonSend(200,"{\"saved\":true,\"restart_required\":true}");
   });
   web.on("/api/printers",HTTP_POST,[]{
